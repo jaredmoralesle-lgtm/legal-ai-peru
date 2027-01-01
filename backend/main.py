@@ -12,7 +12,7 @@ from typing import List, Optional
 import fitz  # PyMuPDF
 from docx import Document as DocxDocument
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from google import genai
@@ -536,3 +536,54 @@ DOCUMENTOS DEL EXPEDIENTE:
 """
     resp = client.models.generate_content(model=MODELO_GEMINI, contents=prompt)
     return {"respuesta": resp.text or ""}
+
+
+@app.post("/expedientes/{exp_id}/analizar-audio")
+async def analizar_audio(
+    exp_id: str,
+    audio: UploadFile = File(...),
+    hablante: str = Form("Interviniente"),
+    usuario: dict = Depends(get_usuario_actual),
+):
+    if not client:
+        raise HTTPException(status_code=500, detail="GEMINI_API_KEY no configurada en .env")
+
+    expedientes = cargar_datos()
+    exp = next((e for e in expedientes if e["id"] == exp_id and e.get("usuario_id") == usuario["id"]), None)
+    if not exp:
+        raise HTTPException(status_code=404, detail="Expediente no encontrado")
+
+    audio_bytes = await audio.read()
+    mime_type = audio.content_type or mimetypes.guess_type(audio.filename or "")[0] or "audio/webm"
+    contexto = construir_contexto_expediente(exp)
+
+    prompt = f"""Eres LEGAL AI PERÚ, un asistente jurídico de apoyo para abogados en el Perú.
+Analiza el audio adjunto correspondiente a: **{hablante}**.
+Cruza lo que se escucha con los documentos del expediente y responde en Markdown claro usando exactamente estas secciones:
+
+### Transcripción literal
+Transcribe fielmente lo que se escucha en el audio en español.
+
+### Puntos clave de lo dicho por {hablante}
+Resume en viñetas breves lo más relevante que afirmó, preguntó o solicitó.
+
+### Relación con el expediente
+Indica qué coincide, qué contradice o qué falta probar respecto a los documentos, citando siempre [archivo, pág. X]. Usa etiquetas en negrita: **Hecho documentado**, **Inferencia**, **Contradicción** o **Pendiente**.
+
+### Sugerencia jurídica para responder
+Da 2 a 4 ideas concretas y prudentes para que el abogado responda en audiencia. No inventes leyes ni hechos.
+
+EXPEDIENTE: {exp['titulo']} ({exp.get('materia', 'Civil')})
+
+DOCUMENTOS DEL EXPEDIENTE:
+{contexto or "(Sin documentos cargados aún)"}
+"""
+
+    resp = client.models.generate_content(
+        model=MODELO_GEMINI,
+        contents=[
+            types.Part.from_bytes(data=audio_bytes, mime_type=mime_type),
+            prompt,
+        ],
+    )
+    return {"resultado": resp.text or ""}
