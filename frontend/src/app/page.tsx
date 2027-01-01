@@ -3,6 +3,14 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8001";
+const TOKEN_KEY = "legal_ai_peru_token";
+
+interface Usuario {
+  id: string;
+  nombre: string;
+  correo: string;
+  fecha_registro?: string;
+}
 
 interface PaginaDoc {
   pagina?: number;
@@ -36,7 +44,22 @@ interface RespuestaVivo {
   hora: string;
 }
 
-type Pestana = "leer" | "resumen" | "analisis" | "integral" | "audiencia" | "vivo";
+interface AudioAudiencia {
+  id: string;
+  nombre: string;
+  hora: string;
+  url: string | null;
+  duracion: number;
+}
+
+type Pestana =
+  | "leer"
+  | "resumen"
+  | "analisis"
+  | "integral"
+  | "audiencia"
+  | "transcripcion"
+  | "audiencia_vivo";
 
 const DOC_COLORS = [
   { dot: "bg-amber-400", pill: "border-amber-500/40 bg-amber-500/10 text-amber-300" },
@@ -46,6 +69,8 @@ const DOC_COLORS = [
   { dot: "bg-rose-400", pill: "border-rose-500/40 bg-rose-500/10 text-rose-300" },
   { dot: "bg-cyan-400", pill: "border-cyan-500/40 bg-cyan-500/10 text-cyan-300" },
 ];
+
+const ETIQUETAS_AUDIO = ["Juez", "Fiscal", "Defensa", "Demandante", "Demandado", "Testigo"];
 
 function getDocColor(index: number) {
   return DOC_COLORS[index % DOC_COLORS.length];
@@ -57,6 +82,12 @@ function esImagen(nombre: string) {
 
 function esPdf(nombre: string) {
   return /\.pdf$/i.test(nombre);
+}
+
+function formatearDuracion(seg: number) {
+  const m = Math.floor(seg / 60);
+  const s = seg % 60;
+  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
 }
 
 function contarPaginas(doc: Documento): number {
@@ -305,6 +336,18 @@ function VisorAnalisisEstructurado({
 }
 
 export default function Home() {
+  // Autenticación
+  const [verificandoSesion, setVerificandoSesion] = useState(true);
+  const [token, setToken] = useState<string | null>(null);
+  const [usuario, setUsuario] = useState<Usuario | null>(null);
+  const [modoAuth, setModoAuth] = useState<"login" | "registro">("login");
+  const [authNombre, setAuthNombre] = useState("");
+  const [authCorreo, setAuthCorreo] = useState("");
+  const [authPassword, setAuthPassword] = useState("");
+  const [authCargando, setAuthCargando] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+
+  // Aplicación
   const [expedientes, setExpedientes] = useState<Expediente[]>([]);
   const [expedienteActivoId, setExpedienteActivoId] = useState<string | null>(null);
   const [docActivoId, setDocActivoId] = useState<string | null>(null);
@@ -320,7 +363,7 @@ export default function Home() {
   const [cargandoAnalisis, setCargandoAnalisis] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  // Estados de Asesor en vivo
+  // Estados de Transcripción
   const [escuchando, setEscuchando] = useState(false);
   const [silenciado, setSilenciado] = useState(false);
   const [transcripcion, setTranscripcion] = useState("");
@@ -329,6 +372,28 @@ export default function Home() {
   const [historialVivo, setHistorialVivo] = useState<RespuestaVivo[]>([]);
   const recognitionRef = useRef<any>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Estados de Audiencia en tiempo real (audios por hablante)
+  const [audiosAudiencia, setAudiosAudiencia] = useState<AudioAudiencia[]>([
+    {
+      id: "audio-inicial-1",
+      nombre: "Juez",
+      hora: "",
+      url: null,
+      duracion: 0,
+    },
+  ]);
+  const [grabandoId, setGrabandoId] = useState<string | null>(null);
+  const [segundosGrabacion, setSegundosGrabacion] = useState(0);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
+  const timerRef = useRef<any>(null);
+
+  const authHeaders = (t?: string | null): HeadersInit => {
+    const activo = t ?? token;
+    return activo ? { Authorization: `Bearer ${activo}` } : {};
+  };
 
   const expedienteActivo = useMemo(
     () => expedientes.find((e) => e.id === expedienteActivoId) || null,
@@ -344,19 +409,20 @@ export default function Home() {
     );
   }, [expedienteActivo, docActivoId]);
 
-  const cargarExpedientes = async (seleccionarId?: string) => {
+  const cargarExpedientes = async (seleccionarId?: string, tok?: string | null) => {
+    const t = tok ?? token;
+    if (!t) return;
     try {
-      const res = await fetch(`${API_URL}/expedientes`);
-      if (!res.ok) throw new Error("No se pudo conectar con el backend en el puerto 8001.");
+      const res = await fetch(`${API_URL}/expedientes`, {
+        headers: authHeaders(t),
+      });
+      if (res.status === 401) {
+        cerrarSesionLocal();
+        return;
+      }
+      if (!res.ok) throw new Error("No se pudo conectar con el servidor.");
       const raw = await res.json();
-      const data: Expediente[] = Array.isArray(raw)
-        ? raw
-        : Array.isArray(raw?.expedientes)
-        ? raw.expedientes
-        : raw && typeof raw === "object"
-        ? (Object.values(raw).filter((v: any) => v && typeof v === "object" && v.id) as Expediente[])
-        : [];
-
+      const data: Expediente[] = Array.isArray(raw) ? raw : [];
       setExpedientes(data);
       const idObjetivo =
         seleccionarId !== undefined
@@ -375,24 +441,108 @@ export default function Home() {
     }
   };
 
+  const cerrarSesionLocal = () => {
+    localStorage.removeItem(TOKEN_KEY);
+    setToken(null);
+    setUsuario(null);
+    setExpedientes([]);
+    setExpedienteActivoId(null);
+    setDocActivoId(null);
+    setAnalisisCache({});
+    setHistorialVivo([]);
+    setTranscripcion("");
+    setErrorMsg(null);
+  };
+
   useEffect(() => {
-    cargarExpedientes();
+    const guardado = localStorage.getItem(TOKEN_KEY);
+    if (!guardado) {
+      setVerificandoSesion(false);
+      return;
+    }
+    fetch(`${API_URL}/auth/yo`, { headers: authHeaders(guardado) })
+      .then((res) => {
+        if (!res.ok) throw new Error("Sesión expirada");
+        return res.json();
+      })
+      .then((data) => {
+        setToken(guardado);
+        setUsuario(data.usuario);
+        return cargarExpedientes(undefined, guardado);
+      })
+      .catch(() => {
+        localStorage.removeItem(TOKEN_KEY);
+      })
+      .finally(() => setVerificandoSesion(false));
+
     return () => {
       if (recognitionRef.current) {
         try {
           recognitionRef.current.stop();
         } catch {}
       }
+      if (timerRef.current) clearInterval(timerRef.current);
+      if (mediaStreamRef.current) {
+        mediaStreamRef.current.getTracks().forEach((tr) => tr.stop());
+      }
     };
   }, []);
 
+  const enviarAuth = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthCargando(true);
+    setAuthError(null);
+    try {
+      const endpoint = modoAuth === "registro" ? "/auth/registro" : "/auth/login";
+      const payload =
+        modoAuth === "registro"
+          ? { nombre: authNombre, correo: authCorreo, password: authPassword }
+          : { correo: authCorreo, password: authPassword };
+
+      const res = await fetch(`${API_URL}${endpoint}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.detail || "No se pudo completar la operación.");
+      }
+
+      localStorage.setItem(TOKEN_KEY, data.token);
+      setToken(data.token);
+      setUsuario(data.usuario);
+      setAuthNombre("");
+      setAuthCorreo("");
+      setAuthPassword("");
+      setPestana("leer");
+      await cargarExpedientes(undefined, data.token);
+    } catch (err: any) {
+      setAuthError(err.message || "Error de autenticación.");
+    } finally {
+      setAuthCargando(false);
+    }
+  };
+
+  const cerrarSesion = async () => {
+    if (token) {
+      try {
+        await fetch(`${API_URL}/auth/logout`, {
+          method: "POST",
+          headers: authHeaders(token),
+        });
+      } catch {}
+    }
+    cerrarSesionLocal();
+  };
+
   const crearExpediente = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!nuevoTitulo.trim()) return;
+    if (!nuevoTitulo.trim() || !token) return;
     try {
       const res = await fetch(`${API_URL}/expedientes`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...authHeaders() },
         body: JSON.stringify({
           titulo: nuevoTitulo.trim(),
           numero: nuevoNumero.trim(),
@@ -418,6 +568,7 @@ export default function Home() {
     try {
       const res = await fetch(`${API_URL}/expedientes/${expId}`, {
         method: "DELETE",
+        headers: authHeaders(),
       });
       if (!res.ok) {
         const txt = await res.text();
@@ -445,6 +596,7 @@ export default function Home() {
       }
       const res = await fetch(`${API_URL}/expedientes/${expedienteActivo.id}/documentos`, {
         method: "POST",
+        headers: authHeaders(),
         body: formData,
       });
       if (!res.ok) {
@@ -467,6 +619,7 @@ export default function Home() {
     try {
       const res = await fetch(`${API_URL}/expedientes/${expId}/documentos/${docId}`, {
         method: "DELETE",
+        headers: authHeaders(),
       });
       if (!res.ok) throw new Error("No se pudo eliminar el documento.");
       if (docActivoId === docId) setDocActivoId(null);
@@ -476,7 +629,10 @@ export default function Home() {
     }
   };
 
-  const ejecutarAnalisis = async (tipo: Exclude<Pestana, "leer" | "vivo">, forzar = false) => {
+  const ejecutarAnalisis = async (
+    tipo: "resumen" | "analisis" | "integral" | "audiencia",
+    forzar = false
+  ) => {
     if (!expedienteActivo || expedienteActivo.documentos.length === 0) return;
     const key = `${expedienteActivo.id}:${tipo}`;
     if (!forzar && analisisCache[key]) return;
@@ -486,7 +642,7 @@ export default function Home() {
     try {
       const res = await fetch(`${API_URL}/expedientes/${expedienteActivo.id}/analizar`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...authHeaders() },
         body: JSON.stringify({ tipo }),
       });
       if (!res.ok) {
@@ -504,12 +660,17 @@ export default function Home() {
 
   const cambiarPestana = (nueva: Pestana) => {
     setPestana(nueva);
-    if (nueva !== "leer" && nueva !== "vivo") {
+    if (
+      nueva === "resumen" ||
+      nueva === "analisis" ||
+      nueva === "integral" ||
+      nueva === "audiencia"
+    ) {
       ejecutarAnalisis(nueva);
     }
   };
 
-  // --- Funciones de Micrófono / En vivo ---
+  // --- Funciones de Transcripción ---
   const iniciarMicrofono = () => {
     const SpeechRecognition =
       (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
@@ -580,12 +741,12 @@ export default function Home() {
     try {
       const res = await fetch(`${API_URL}/expedientes/${expedienteActivo.id}/asesor-vivo`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...authHeaders() },
         body: JSON.stringify({ pregunta }),
       });
       if (!res.ok) {
         const txt = await res.text();
-        throw new Error(txt || "No se pudo consultar al asesor en vivo.");
+        throw new Error(txt || "No se pudo consultar al asesor.");
       }
       const data = await res.json();
       const ahora = new Date();
@@ -605,7 +766,7 @@ export default function Home() {
       ]);
       setPreguntaRapida("");
     } catch (err: any) {
-      setErrorMsg(err.message || "Error al consultar asesor en vivo.");
+      setErrorMsg(err.message || "Error al consultar asesor.");
     } finally {
       setConsultandoVivo(false);
     }
@@ -616,9 +777,225 @@ export default function Home() {
   };
 
   const limpiarHistorialVivo = () => {
-    const ok = window.confirm("¿Eliminar todas las preguntas del historial en vivo?");
+    const ok = window.confirm("¿Eliminar todas las preguntas del historial?");
     if (ok) setHistorialVivo([]);
   };
+
+  // --- Funciones de Audiencia en tiempo real (grabación de audios nombrados) ---
+  const agregarNuevoAudio = () => {
+    const nuevo: AudioAudiencia = {
+      id: `audio-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      nombre: `Audio ${audiosAudiencia.length + 1}`,
+      hora: "",
+      url: null,
+      duracion: 0,
+    };
+    setAudiosAudiencia((prev) => [...prev, nuevo]);
+  };
+
+  const renombrarAudio = (id: string, nombre: string) => {
+    setAudiosAudiencia((prev) =>
+      prev.map((a) => (a.id === id ? { ...a, nombre } : a))
+    );
+  };
+
+  const eliminarAudio = (id: string) => {
+    if (grabandoId === id) {
+      detenerGrabacionAudio();
+    }
+    setAudiosAudiencia((prev) => {
+      const target = prev.find((a) => a.id === id);
+      if (target?.url) URL.revokeObjectURL(target.url);
+      return prev.filter((a) => a.id !== id);
+    });
+  };
+
+  const iniciarGrabacionAudio = async (id: string) => {
+    if (grabandoId && grabandoId !== id) {
+      detenerGrabacionAudio();
+    }
+    setErrorMsg(null);
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      mediaStreamRef.current = stream;
+      audioChunksRef.current = [];
+      const recorder = new MediaRecorder(stream);
+      mediaRecorderRef.current = recorder;
+
+      recorder.ondataavailable = (e) => {
+        if (e.data && e.data.size > 0) {
+          audioChunksRef.current.push(e.data);
+        }
+      };
+
+      const inicioMs = Date.now();
+      recorder.onstop = () => {
+        const blob = new Blob(audioChunksRef.current, { type: "audio/webm" });
+        const url = URL.createObjectURL(blob);
+        const dur = Math.max(1, Math.round((Date.now() - inicioMs) / 1000));
+        const hora = new Date().toLocaleTimeString("es-PE", {
+          hour: "2-digit",
+          minute: "2-digit",
+          second: "2-digit",
+        });
+
+        setAudiosAudiencia((prev) =>
+          prev.map((a) => {
+            if (a.id !== id) return a;
+            if (a.url) URL.revokeObjectURL(a.url);
+            return { ...a, url, duracion: dur, hora };
+          })
+        );
+
+        if (mediaStreamRef.current) {
+          mediaStreamRef.current.getTracks().forEach((tr) => tr.stop());
+          mediaStreamRef.current = null;
+        }
+        if (timerRef.current) {
+          clearInterval(timerRef.current);
+          timerRef.current = null;
+        }
+        setGrabandoId(null);
+        setSegundosGrabacion(0);
+      };
+
+      recorder.start();
+      setGrabandoId(id);
+      setSegundosGrabacion(0);
+      timerRef.current = setInterval(() => {
+        setSegundosGrabacion((s) => s + 1);
+      }, 1000);
+    } catch {
+      setErrorMsg("Permite el acceso al micrófono en tu navegador para grabar audio.");
+    }
+  };
+
+  const detenerGrabacionAudio = () => {
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+      mediaRecorderRef.current.stop();
+    }
+  };
+
+  if (verificandoSesion) {
+    return (
+      <div className="min-h-screen bg-stone-950 text-stone-300 flex items-center justify-center">
+        <div className="text-center space-y-3">
+          <div className="inline-block h-8 w-8 rounded-full border-2 border-amber-500 border-t-transparent animate-spin" />
+          <p className="text-xs">Cargando LEGAL AI PERÚ...</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (!usuario || !token) {
+    return (
+      <div className="min-h-screen bg-stone-950 text-stone-100 flex items-center justify-center p-4">
+        <div className="w-full max-w-md rounded-2xl border border-stone-800 bg-stone-900/90 p-7 shadow-2xl space-y-6">
+          <div className="flex flex-col items-center text-center gap-2">
+            <div className="h-14 w-14 rounded-2xl bg-amber-500/15 border border-amber-500/40 flex items-center justify-center font-serif font-bold text-xl text-amber-400 tracking-wider">
+              JCM
+            </div>
+            <h1 className="text-xl font-serif font-bold tracking-wide text-stone-100">
+              LEGAL AI PERÚ
+            </h1>
+            <p className="text-xs text-stone-400">
+              Cada cuenta mantiene sus expedientes y documentos privados.
+            </p>
+          </div>
+
+          <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-stone-950 border border-stone-800">
+            <button
+              type="button"
+              onClick={() => {
+                setModoAuth("login");
+                setAuthError(null);
+              }}
+              className={`py-2 rounded-lg text-xs font-semibold transition ${
+                modoAuth === "login"
+                  ? "bg-amber-500 text-stone-950"
+                  : "text-stone-400 hover:text-stone-100"
+              }`}
+            >
+              Iniciar sesión
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setModoAuth("registro");
+                setAuthError(null);
+              }}
+              className={`py-2 rounded-lg text-xs font-semibold transition ${
+                modoAuth === "registro"
+                  ? "bg-amber-500 text-stone-950"
+                  : "text-stone-400 hover:text-stone-100"
+              }`}
+            >
+              Crear cuenta
+            </button>
+          </div>
+
+          {authError && (
+            <div className="px-3.5 py-2.5 rounded-xl border border-red-500/40 bg-red-500/10 text-red-300 text-xs">
+              {authError}
+            </div>
+          )}
+
+          <form onSubmit={enviarAuth} className="space-y-4">
+            {modoAuth === "registro" && (
+              <div className="space-y-1.5">
+                <label className="text-xs text-stone-300">Nombre completo</label>
+                <input
+                  type="text"
+                  required
+                  value={authNombre}
+                  onChange={(e) => setAuthNombre(e.target.value)}
+                  placeholder="Ej. Jared Mendoza"
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-stone-950 border border-stone-700 text-sm text-stone-100 focus:outline-none focus:border-amber-500"
+                />
+              </div>
+            )}
+
+            <div className="space-y-1.5">
+              <label className="text-xs text-stone-300">Correo electrónico</label>
+              <input
+                type="email"
+                required
+                value={authCorreo}
+                onChange={(e) => setAuthCorreo(e.target.value)}
+                placeholder="correo@ejemplo.com"
+                className="w-full px-3.5 py-2.5 rounded-xl bg-stone-950 border border-stone-700 text-sm text-stone-100 focus:outline-none focus:border-amber-500"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="text-xs text-stone-300">Contraseña</label>
+              <input
+                type="password"
+                required
+                minLength={6}
+                value={authPassword}
+                onChange={(e) => setAuthPassword(e.target.value)}
+                placeholder="Mínimo 6 caracteres"
+                className="w-full px-3.5 py-2.5 rounded-xl bg-stone-950 border border-stone-700 text-sm text-stone-100 focus:outline-none focus:border-amber-500"
+              />
+            </div>
+
+            <button
+              type="submit"
+              disabled={authCargando}
+              className="w-full py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-stone-950 font-semibold text-sm transition"
+            >
+              {authCargando
+                ? "Procesando..."
+                : modoAuth === "registro"
+                ? "Registrarme"
+                : "Entrar"}
+            </button>
+          </form>
+        </div>
+      </div>
+    );
+  }
 
   const tieneDocs = (expedienteActivo?.documentos?.length || 0) > 0;
   const keyActual = expedienteActivo ? `${expedienteActivo.id}:${pestana}` : "";
@@ -768,6 +1145,21 @@ export default function Home() {
             })
           )}
         </div>
+
+        {/* Usuario logueado */}
+        <div className="p-3 border-t border-stone-800 bg-stone-950/60 space-y-2">
+          <div className="min-w-0">
+            <p className="text-xs font-semibold text-stone-200 truncate">{usuario.nombre}</p>
+            <p className="text-[11px] text-stone-500 truncate">{usuario.correo}</p>
+          </div>
+          <button
+            type="button"
+            onClick={cerrarSesion}
+            className="w-full py-1.5 rounded-lg border border-stone-700 bg-stone-900 hover:bg-stone-800 text-stone-300 hover:text-white text-xs transition"
+          >
+            Cerrar sesión
+          </button>
+        </div>
       </aside>
 
       {/* Área principal */}
@@ -786,9 +1178,8 @@ export default function Home() {
             )}
           </div>
 
-          {/* Pestañas (solo visibles cuando hay documentos) */}
           {tieneDocs && (
-            <nav className="flex items-center gap-1 p-1 rounded-xl border border-stone-800 bg-stone-900">
+            <nav className="flex items-center gap-1 p-1 rounded-xl border border-stone-800 bg-stone-900 overflow-x-auto">
               {(
                 [
                   { id: "leer", label: "Leer" },
@@ -801,7 +1192,7 @@ export default function Home() {
                 <button
                   key={tab.id}
                   onClick={() => cambiarPestana(tab.id)}
-                  className={`px-3.5 py-1.5 rounded-lg text-xs font-medium transition ${
+                  className={`px-3 py-1.5 rounded-lg text-xs font-medium transition whitespace-nowrap ${
                     pestana === tab.id
                       ? "bg-amber-500 text-stone-950 font-semibold"
                       : "text-stone-300 hover:text-stone-100 hover:bg-stone-800"
@@ -811,20 +1202,29 @@ export default function Home() {
                 </button>
               ))}
               <button
-                onClick={() => cambiarPestana("vivo")}
-                className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition flex items-center gap-1.5 ${
-                  pestana === "vivo"
+                onClick={() => cambiarPestana("transcripcion")}
+                className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition flex items-center gap-1.5 whitespace-nowrap ${
+                  pestana === "transcripcion"
                     ? "bg-rose-600 text-white"
                     : "text-rose-300 hover:text-white hover:bg-rose-600/20"
                 }`}
               >
                 <span className="h-2 w-2 rounded-full bg-current" />
-                En vivo
+                Transcripción
+              </button>
+              <button
+                onClick={() => cambiarPestana("audiencia_vivo")}
+                className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition whitespace-nowrap ${
+                  pestana === "audiencia_vivo"
+                    ? "bg-emerald-600 text-white"
+                    : "text-emerald-300 hover:text-white hover:bg-emerald-600/20"
+                }`}
+              >
+                Audiencia en vivo
               </button>
             </nav>
           )}
 
-          {/* Subir documentos */}
           <div className="shrink-0">
             <input
               ref={fileInputRef}
@@ -844,7 +1244,6 @@ export default function Home() {
           </div>
         </header>
 
-        {/* Mensaje de error */}
         {errorMsg && (
           <div className="mx-5 mt-3 px-4 py-2.5 rounded-xl border border-red-500/40 bg-red-500/10 text-red-300 text-xs flex items-center justify-between gap-3">
             <span>{errorMsg}</span>
@@ -854,7 +1253,6 @@ export default function Home() {
           </div>
         )}
 
-        {/* Contenido principal */}
         <section className="flex-1 overflow-y-auto p-6">
           {!expedienteActivo ? (
             <div className="h-full flex items-center justify-center text-stone-400 text-sm">
@@ -866,7 +1264,7 @@ export default function Home() {
                 Este expediente aún no tiene documentos
               </p>
               <p className="text-stone-500 text-xs mb-5 max-w-md">
-                Sube archivos en formato PDF, Word (.docx) o fotos (.jpg, .png, .webp) para habilitar la lectura, el resumen, el análisis y el asesor en vivo.
+                Sube archivos en formato PDF, Word (.docx) o fotos (.jpg, .png, .webp) para habilitar la lectura, el resumen, el análisis, la transcripción y la audiencia en vivo.
               </p>
               <button
                 onClick={() => fileInputRef.current?.click()}
@@ -886,7 +1284,7 @@ export default function Home() {
 
               {esPdf(docActivo.nombre) ? (
                 <iframe
-                  src={`${API_URL}/expedientes/${expedienteActivo.id}/documentos/${docActivo.id}/archivo`}
+                  src={`${API_URL}/expedientes/${expedienteActivo.id}/documentos/${docActivo.id}/archivo?token=${encodeURIComponent(token)}`}
                   className="w-full flex-1 min-h-[75vh] rounded-xl border border-stone-800 bg-white"
                   title={docActivo.nombre}
                 />
@@ -894,7 +1292,7 @@ export default function Home() {
                 <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
                   <div className="rounded-xl border border-stone-800 bg-stone-900 p-3 flex items-center justify-center">
                     <img
-                      src={`${API_URL}/expedientes/${expedienteActivo.id}/documentos/${docActivo.id}/archivo`}
+                      src={`${API_URL}/expedientes/${expedienteActivo.id}/documentos/${docActivo.id}/archivo?token=${encodeURIComponent(token)}`}
                       alt={docActivo.nombre}
                       className="max-h-[70vh] rounded-lg object-contain"
                     />
@@ -914,14 +1312,13 @@ export default function Home() {
                 </div>
               )}
             </div>
-          ) : pestana === "vivo" ? (
+          ) : pestana === "transcripcion" ? (
             <div className="max-w-4xl mx-auto space-y-5 pb-12">
-              {/* Controles de micrófono y transcripción */}
               <div className="rounded-2xl border border-stone-800 bg-stone-900/90 p-5 space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <h3 className="text-sm font-semibold text-stone-100">
-                      Asesor IA en vivo (solo texto)
+                      Transcripción en vivo (solo texto)
                     </h3>
                     <p className="text-xs text-stone-400">
                       Escucha las preguntas de la audiencia y consulta sugerencias basadas en el expediente.
@@ -1006,7 +1403,6 @@ export default function Home() {
                 </form>
               </div>
 
-              {/* Botón para limpiar todo si hay más de 1 pregunta */}
               {historialVivo.length > 1 && (
                 <div className="flex justify-end">
                   <button
@@ -1019,7 +1415,6 @@ export default function Home() {
                 </div>
               )}
 
-              {/* Tarjetas de preguntas y respuestas con botón X */}
               {historialVivo.map((item) => (
                 <div
                   key={item.id}
@@ -1065,6 +1460,120 @@ export default function Home() {
                 </div>
               ))}
             </div>
+          ) : pestana === "audiencia_vivo" ? (
+            <div className="max-w-4xl mx-auto space-y-5 pb-14">
+              <div className="rounded-2xl border border-emerald-500/30 bg-stone-900/90 p-5">
+                <h3 className="text-base font-serif font-bold text-emerald-400">
+                  Uso en audiencia en tiempo real
+                </h3>
+                <p className="text-xs text-stone-400 mt-1">
+                  Graba cada intervención por separado y asígnale el nombre de quien habla (por ejemplo: Juez, Fiscal, Defensa o Testigo). Usa el botón <strong className="text-stone-200">+</strong> de abajo para agregar nuevos audios.
+                </p>
+              </div>
+
+              <div className="space-y-4">
+                {audiosAudiencia.map((audio, idx) => {
+                  const estaGrabando = grabandoId === audio.id;
+                  return (
+                    <div
+                      key={audio.id}
+                      className={`rounded-2xl border p-5 space-y-4 transition ${
+                        estaGrabando
+                          ? "border-rose-500/70 bg-stone-900 shadow-lg shadow-rose-950/30"
+                          : "border-stone-800 bg-stone-900/90"
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div className="flex items-center gap-3 flex-1 min-w-[220px]">
+                          <span className="h-7 w-7 rounded-full bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 text-xs font-bold flex items-center justify-center shrink-0">
+                            {idx + 1}
+                          </span>
+                          <input
+                            type="text"
+                            value={audio.nombre}
+                            onChange={(e) => renombrarAudio(audio.id, e.target.value)}
+                            placeholder="Nombre de quien habla (ej. Juez)"
+                            className="flex-1 rounded-xl bg-stone-950 border border-stone-700 px-3.5 py-2 text-sm font-semibold text-stone-100 placeholder:text-stone-500 focus:outline-none focus:border-emerald-500"
+                          />
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          {!estaGrabando ? (
+                            <button
+                              type="button"
+                              onClick={() => iniciarGrabacionAudio(audio.id)}
+                              className="px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold transition flex items-center gap-1.5"
+                            >
+                              <span className="h-2 w-2 rounded-full bg-white" />
+                              {audio.url ? "Volver a grabar" : "Grabar audio"}
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={detenerGrabacionAudio}
+                              className="px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-stone-950 text-xs font-semibold transition flex items-center gap-2"
+                            >
+                              <span className="h-2 w-2 rounded-sm bg-stone-950 animate-pulse" />
+                              Detener ({formatearDuracion(segundosGrabacion)})
+                            </button>
+                          )}
+
+                          <button
+                            type="button"
+                            onClick={() => eliminarAudio(audio.id)}
+                            title="Eliminar audio"
+                            className="h-8 w-8 rounded-lg border border-stone-700 bg-stone-950 text-stone-400 hover:border-red-500/60 hover:bg-red-500/10 hover:text-red-400 transition flex items-center justify-center text-xs"
+                          >
+                            ✕
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {ETIQUETAS_AUDIO.map((etiqueta) => (
+                          <button
+                            key={etiqueta}
+                            type="button"
+                            onClick={() => renombrarAudio(audio.id, etiqueta)}
+                            className={`px-2.5 py-1 rounded-full text-[11px] border transition ${
+                              audio.nombre.trim().toLowerCase() === etiqueta.toLowerCase()
+                                ? "border-emerald-500/60 bg-emerald-500/15 text-emerald-300 font-semibold"
+                                : "border-stone-700 bg-stone-950 text-stone-400 hover:text-stone-200 hover:border-stone-500"
+                            }`}
+                          >
+                            {etiqueta}
+                          </button>
+                        ))}
+                      </div>
+
+                      {audio.url && (
+                        <div className="rounded-xl bg-stone-950 border border-stone-800 p-3 flex flex-col sm:flex-row sm:items-center gap-3">
+                          <audio controls src={audio.url} className="w-full h-9" />
+                          <div className="text-[11px] text-stone-400 font-mono whitespace-nowrap shrink-0">
+                            {formatearDuracion(audio.duracion)}
+                            {audio.hora ? ` · ${audio.hora}` : ""}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="flex justify-center pt-2">
+                <button
+                  type="button"
+                  onClick={agregarNuevoAudio}
+                  title="Agregar nuevo audio"
+                  className="group flex items-center gap-2.5 px-6 py-3 rounded-2xl border-2 border-dashed border-emerald-500/50 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 hover:text-emerald-200 transition"
+                >
+                  <span className="h-7 w-7 rounded-full bg-emerald-500 text-stone-950 text-lg font-bold flex items-center justify-center leading-none">
+                    +
+                  </span>
+                  <span className="text-sm font-semibold">Agregar nuevo audio</span>
+                </button>
+              </div>
+            </div>
           ) : (
             <VisorAnalisisEstructurado
               texto={analisisCache[keyActual] || ""}
@@ -1080,7 +1589,10 @@ export default function Home() {
               }
               cargando={cargandoAnalisis}
               onRegenerar={() =>
-                ejecutarAnalisis(pestana as Exclude<Pestana, "leer" | "vivo">, true)
+                ejecutarAnalisis(
+                  pestana as "resumen" | "analisis" | "integral" | "audiencia",
+                  true
+                )
               }
             />
           )}
