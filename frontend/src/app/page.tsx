@@ -49,7 +49,18 @@ interface AudioAudiencia {
   nombre: string;
   hora: string;
   url: string | null;
+  blob: Blob | null;
   duracion: number;
+}
+
+interface AudioGuardado {
+  id: string;
+  nombre: string;
+  archivoNombre: string;
+  url: string;
+  blob: Blob;
+  hora: string;
+  analisis?: string;
 }
 
 type Pestana =
@@ -59,7 +70,8 @@ type Pestana =
   | "integral"
   | "audiencia"
   | "transcripcion"
-  | "audiencia_vivo";
+  | "audiencia_vivo"
+  | "analisis_audio";
 
 const DOC_COLORS = [
   { dot: "bg-amber-400", pill: "border-amber-500/40 bg-amber-500/10 text-amber-300" },
@@ -241,7 +253,7 @@ function VisorAnalisisEstructurado({
     return (
       <div className="max-w-4xl mx-auto py-16 text-center">
         <div className="inline-block h-8 w-8 rounded-full border-2 border-amber-500 border-t-transparent animate-spin mb-4" />
-        <p className="text-stone-300 text-sm">Analizando documentos del expediente con Gemini...</p>
+        <p className="text-stone-300 text-sm">Analizando con Gemini...</p>
       </div>
     );
   }
@@ -250,7 +262,7 @@ function VisorAnalisisEstructurado({
     return (
       <div className="max-w-3xl mx-auto py-16 text-center">
         <p className="text-stone-400 text-sm mb-4">
-          Aún no se ha generado <span className="text-amber-400 font-medium">{titulo}</span> para este expediente.
+          Aún no se ha generado <span className="text-amber-400 font-medium">{titulo}</span>.
         </p>
         <button
           onClick={onRegenerar}
@@ -373,13 +385,14 @@ export default function Home() {
   const recognitionRef = useRef<any>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Estados de Audiencia en tiempo real (audios por hablante)
+  // Estados de Audiencia en tiempo real (grabación)
   const [audiosAudiencia, setAudiosAudiencia] = useState<AudioAudiencia[]>([
     {
       id: "audio-inicial-1",
       nombre: "Juez",
       hora: "",
       url: null,
+      blob: null,
       duracion: 0,
     },
   ]);
@@ -389,6 +402,12 @@ export default function Home() {
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
   const timerRef = useRef<any>(null);
+
+  // Estados de Audios guardados / subidos (panel izquierdo) y análisis IA de audio
+  const [audiosGuardados, setAudiosGuardados] = useState<AudioGuardado[]>([]);
+  const [audioSeleccionadoId, setAudioSeleccionadoId] = useState<string | null>(null);
+  const [analizandoAudio, setAnalizandoAudio] = useState(false);
+  const audioUploadRef = useRef<HTMLInputElement | null>(null);
 
   const authHeaders = (t?: string | null): HeadersInit => {
     const activo = t ?? token;
@@ -408,6 +427,11 @@ export default function Home() {
       null
     );
   }, [expedienteActivo, docActivoId]);
+
+  const audioSeleccionado = useMemo(
+    () => audiosGuardados.find((a) => a.id === audioSeleccionadoId) || null,
+    [audiosGuardados, audioSeleccionadoId]
+  );
 
   const cargarExpedientes = async (seleccionarId?: string, tok?: string | null) => {
     const t = tok ?? token;
@@ -781,13 +805,14 @@ export default function Home() {
     if (ok) setHistorialVivo([]);
   };
 
-  // --- Funciones de Audiencia en tiempo real (grabación de audios nombrados) ---
+  // --- Funciones de Audiencia en tiempo real (grabación) ---
   const agregarNuevoAudio = () => {
     const nuevo: AudioAudiencia = {
       id: `audio-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       nombre: `Audio ${audiosAudiencia.length + 1}`,
       hora: "",
       url: null,
+      blob: null,
       duracion: 0,
     };
     setAudiosAudiencia((prev) => [...prev, nuevo]);
@@ -843,7 +868,7 @@ export default function Home() {
           prev.map((a) => {
             if (a.id !== id) return a;
             if (a.url) URL.revokeObjectURL(a.url);
-            return { ...a, url, duracion: dur, hora };
+            return { ...a, url, blob, duracion: dur, hora };
           })
         );
 
@@ -874,6 +899,127 @@ export default function Home() {
     if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
       mediaRecorderRef.current.stop();
     }
+  };
+
+  // --- Funciones de Biblioteca de Audios (izquierda) y Análisis con IA ---
+  const descargarYGuardarAudio = (audio: AudioAudiencia) => {
+    if (!audio.blob) return;
+    const limpio = audio.nombre.trim().replace(/[^a-zA-Z0-9áéíóúÁÉÍÓÚñÑ_-]+/g, "_") || "audio";
+    const archivoNombre = `${limpio}.webm`;
+
+    // 1. Descargar a la PC
+    const downloadUrl = URL.createObjectURL(audio.blob);
+    const a = document.createElement("a");
+    a.href = downloadUrl;
+    a.download = archivoNombre;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(downloadUrl), 1000);
+
+    // 2. Guardar en el panel izquierdo "Audios"
+    const nuevoGuardado: AudioGuardado = {
+      id: `guardado-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      nombre: audio.nombre.trim() || "Audio",
+      archivoNombre,
+      url: URL.createObjectURL(audio.blob),
+      blob: audio.blob,
+      hora:
+        audio.hora ||
+        new Date().toLocaleTimeString("es-PE", {
+          hour: "2-digit",
+          minute: "2-digit",
+          second: "2-digit",
+        }),
+    };
+    setAudiosGuardados((prev) => [nuevoGuardado, ...prev]);
+    setAudioSeleccionadoId(nuevoGuardado.id);
+  };
+
+  const subirArchivosAudio = (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    const nuevos: AudioGuardado[] = Array.from(files).map((file) => ({
+      id: `subido-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      nombre: file.name.replace(/\.[^.]+$/, ""),
+      archivoNombre: file.name,
+      url: URL.createObjectURL(file),
+      blob: file,
+      hora: new Date().toLocaleTimeString("es-PE", {
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+      }),
+    }));
+    setAudiosGuardados((prev) => [...nuevos, ...prev]);
+    if (nuevos[0]) setAudioSeleccionadoId(nuevos[0].id);
+    if (audioUploadRef.current) audioUploadRef.current.value = "";
+  };
+
+  const eliminarAudioGuardado = (id: string) => {
+    setAudiosGuardados((prev) => {
+      const target = prev.find((x) => x.id === id);
+      if (target) URL.revokeObjectURL(target.url);
+      return prev.filter((x) => x.id !== id);
+    });
+    if (audioSeleccionadoId === id) {
+      setAudioSeleccionadoId(null);
+      if (pestana === "analisis_audio") setPestana("audiencia_vivo");
+    }
+  };
+
+  const analizarAudioConIA = async (item: AudioGuardado) => {
+    if (!expedienteActivo) {
+      setErrorMsg("Selecciona o crea un expediente primero para cruzar el audio.");
+      return;
+    }
+    setAudioSeleccionadoId(item.id);
+    setPestana("analisis_audio");
+    setAnalizandoAudio(true);
+    setErrorMsg(null);
+    try {
+      const formData = new FormData();
+      formData.append("audio", item.blob, item.archivoNombre);
+      formData.append("hablante", item.nombre || "Interviniente");
+
+      const res = await fetch(`${API_URL}/expedientes/${expedienteActivo.id}/analizar-audio`, {
+        method: "POST",
+        headers: authHeaders(),
+        body: formData,
+      });
+      if (!res.ok) {
+        const txt = await res.text();
+        throw new Error(txt || "No se pudo analizar el audio.");
+      }
+      const data = await res.json();
+      setAudiosGuardados((prev) =>
+        prev.map((a) => (a.id === item.id ? { ...a, analisis: data.resultado || "" } : a))
+      );
+    } catch (err: any) {
+      setErrorMsg(err.message || "Error al analizar el audio con Gemini.");
+    } finally {
+      setAnalizandoAudio(false);
+    }
+  };
+
+  const analizarDesdeGrabacion = (audio: AudioAudiencia) => {
+    if (!audio.blob) return;
+    const limpio = audio.nombre.trim().replace(/[^a-zA-Z0-9áéíóúÁÉÍÓÚñÑ_-]+/g, "_") || "audio";
+    const tempItem: AudioGuardado = {
+      id: `guardado-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      nombre: audio.nombre.trim() || "Audio",
+      archivoNombre: `${limpio}.webm`,
+      url: URL.createObjectURL(audio.blob),
+      blob: audio.blob,
+      hora:
+        audio.hora ||
+        new Date().toLocaleTimeString("es-PE", {
+          hour: "2-digit",
+          minute: "2-digit",
+          second: "2-digit",
+        }),
+    };
+    setAudiosGuardados((prev) => [tempItem, ...prev]);
+    analizarAudioConIA(tempItem);
   };
 
   if (verificandoSesion) {
@@ -1060,90 +1206,173 @@ export default function Home() {
           )}
         </div>
 
-        <div className="flex-1 overflow-y-auto p-3 space-y-3">
-          {expedientes.length === 0 ? (
-            <p className="text-xs text-stone-500 text-center py-6">
-              Crea un expediente para comenzar.
-            </p>
-          ) : (
-            expedientes.map((exp) => {
-              const activo = exp.id === expedienteActivoId;
-              return (
-                <div
-                  key={exp.id}
-                  className={`rounded-xl border transition ${
-                    activo
-                      ? "border-amber-500/40 bg-stone-900"
-                      : "border-stone-800 bg-stone-950/50 hover:border-stone-700"
-                  }`}
-                >
-                  <div className="flex items-start justify-between gap-1 px-3 py-2.5">
-                    <button
-                      onClick={() => {
-                        setExpedienteActivoId(exp.id);
-                        setDocActivoId(exp.documentos[0]?.id || null);
-                        setPestana("leer");
-                      }}
-                      className="flex-1 min-w-0 text-left"
-                    >
-                      <p className="text-xs font-semibold text-stone-100 truncate">{exp.titulo}</p>
-                      <p className="text-[11px] text-amber-400/90 truncate">
-                        {exp.numero ? `${exp.numero} · ` : ""}
-                        {exp.materia || "Civil"}
-                      </p>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => eliminarExpediente(exp.id, exp.titulo)}
-                      title="Eliminar expediente"
-                      className="text-stone-500 hover:text-red-400 px-1.5 py-0.5 rounded transition shrink-0 text-xs"
-                    >
-                      ✕
-                    </button>
-                  </div>
-
-                  {activo && exp.documentos.length > 0 && (
-                    <div className="px-2 pb-2 space-y-1 border-t border-stone-800 pt-2">
-                      {exp.documentos.map((doc, dIdx) => {
-                        const color = getDocColor(dIdx);
-                        const seleccionado = docActivo?.id === doc.id && pestana === "leer";
-                        return (
-                          <div
-                            key={doc.id}
-                            className={`flex items-center gap-2 px-2 py-1.5 rounded-lg text-[11px] transition ${
-                              seleccionado
-                                ? "bg-amber-500/15 text-amber-200"
-                                : "text-stone-300 hover:bg-stone-800"
-                            }`}
-                          >
-                            <span className={`h-2 w-2 rounded-full shrink-0 ${color.dot}`} />
-                            <button
-                              onClick={() => {
-                                setDocActivoId(doc.id);
-                                setPestana("leer");
-                              }}
-                              className="flex-1 text-left truncate"
-                              title={doc.nombre}
-                            >
-                              {doc.nombre}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => eliminarDocumento(exp.id, doc.id, doc.nombre)}
-                              title="Eliminar documento"
-                              className="text-stone-500 hover:text-red-400 px-1 transition shrink-0"
-                            >
-                              ✕
-                            </button>
-                          </div>
-                        );
-                      })}
+        <div className="flex-1 overflow-y-auto p-3 space-y-4">
+          {/* Expedientes */}
+          <div className="space-y-3">
+            {expedientes.length === 0 ? (
+              <p className="text-xs text-stone-500 text-center py-4">
+                Crea un expediente para comenzar.
+              </p>
+            ) : (
+              expedientes.map((exp) => {
+                const activo = exp.id === expedienteActivoId;
+                return (
+                  <div
+                    key={exp.id}
+                    className={`rounded-xl border transition ${
+                      activo
+                        ? "border-amber-500/40 bg-stone-900"
+                        : "border-stone-800 bg-stone-950/50 hover:border-stone-700"
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-1 px-3 py-2.5">
+                      <button
+                        onClick={() => {
+                          setExpedienteActivoId(exp.id);
+                          setDocActivoId(exp.documentos[0]?.id || null);
+                          setPestana("leer");
+                        }}
+                        className="flex-1 min-w-0 text-left"
+                      >
+                        <p className="text-xs font-semibold text-stone-100 truncate">
+                          {exp.titulo}
+                        </p>
+                        <p className="text-[11px] text-amber-400/90 truncate">
+                          {exp.numero ? `${exp.numero} · ` : ""}
+                          {exp.materia || "Civil"}
+                        </p>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => eliminarExpediente(exp.id, exp.titulo)}
+                        title="Eliminar expediente"
+                        className="text-stone-500 hover:text-red-400 px-1.5 py-0.5 rounded transition shrink-0 text-xs"
+                      >
+                        ✕
+                      </button>
                     </div>
-                  )}
-                </div>
-              );
-            })
-          )}
+
+                    {activo && exp.documentos.length > 0 && (
+                      <div className="px-2 pb-2 space-y-1 border-t border-stone-800 pt-2">
+                        {exp.documentos.map((doc, dIdx) => {
+                          const color = getDocColor(dIdx);
+                          const seleccionado = docActivo?.id === doc.id && pestana === "leer";
+                          return (
+                            <div
+                              key={doc.id}
+                              className={`flex items-center gap-2 px-2 py-1.5 rounded-lg text-[11px] transition ${
+                                seleccionado
+                                  ? "bg-amber-500/15 text-amber-200"
+                                  : "text-stone-300 hover:bg-stone-800"
+                              }`}
+                            >
+                              <span className={`h-2 w-2 rounded-full shrink-0 ${color.dot}`} />
+                              <button
+                                onClick={() => {
+                                  setDocActivoId(doc.id);
+                                  setPestana("leer");
+                                }}
+                                className="flex-1 text-left truncate"
+                                title={doc.nombre}
+                              >
+                                {doc.nombre}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => eliminarDocumento(exp.id, doc.id, doc.nombre)}
+                                title="Eliminar documento"
+                                className="text-stone-500 hover:text-red-400 px-1 transition shrink-0"
+                              >
+                                ✕
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                );
+              })
+            )}
+          </div>
+
+          {/* Nuevo apartado: Audios guardados y subidos */}
+          <div className="border-t border-stone-800 pt-3 space-y-2">
+            <div className="flex items-center justify-between px-1">
+              <p className="text-[11px] font-semibold uppercase tracking-wider text-emerald-400">
+                Audios ({audiosGuardados.length})
+              </p>
+              <input
+                ref={audioUploadRef}
+                type="file"
+                multiple
+                accept="audio/*,.mp3,.wav,.m4a,.webm,.ogg"
+                className="hidden"
+                onChange={(e) => subirArchivosAudio(e.target.files)}
+              />
+              <button
+                type="button"
+                onClick={() => audioUploadRef.current?.click()}
+                className="text-[11px] px-2 py-0.5 rounded-md border border-emerald-500/40 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20 transition"
+              >
+                + Subir
+              </button>
+            </div>
+
+            {audiosGuardados.length === 0 ? (
+              <p className="text-[11px] text-stone-500 px-1">
+                Descarga un audio grabado o sube uno para analizarlo con IA.
+              </p>
+            ) : (
+              <div className="space-y-1.5">
+                {audiosGuardados.map((aud) => {
+                  const sel =
+                    audioSeleccionadoId === aud.id && pestana === "analisis_audio";
+                  return (
+                    <div
+                      key={aud.id}
+                      className={`rounded-lg border p-2 space-y-1.5 transition ${
+                        sel
+                          ? "border-emerald-500/50 bg-emerald-500/10"
+                          : "border-stone-800 bg-stone-950/60"
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1">
+                        <span
+                          className="text-[11px] font-semibold text-stone-200 truncate"
+                          title={aud.archivoNombre}
+                        >
+                          {aud.nombre}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => eliminarAudioGuardado(aud.id)}
+                          className="text-stone-500 hover:text-red-400 text-[11px] px-1 shrink-0"
+                          title="Quitar audio"
+                        >
+                          ✕
+                        </button>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (aud.analisis) {
+                            setAudioSeleccionadoId(aud.id);
+                            setPestana("analisis_audio");
+                          } else {
+                            analizarAudioConIA(aud);
+                          }
+                        }}
+                        className="w-full py-1 rounded bg-emerald-600/90 hover:bg-emerald-500 text-white text-[11px] font-semibold transition"
+                      >
+                        {aud.analisis ? "Ver análisis IA" : "Enviar a IA"}
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         </div>
 
         {/* Usuario logueado */}
@@ -1467,7 +1696,9 @@ export default function Home() {
                   Uso en audiencia en tiempo real
                 </h3>
                 <p className="text-xs text-stone-400 mt-1">
-                  Graba cada intervención por separado y asígnale el nombre de quien habla (por ejemplo: Juez, Fiscal, Defensa o Testigo). Usa el botón <strong className="text-stone-200">+</strong> de abajo para agregar nuevos audios.
+                  Graba cada intervención y asígnale el nombre de quien habla. Pulsa{" "}
+                  <strong className="text-stone-200">Descargar y guardar</strong> para enviarlo a tu panel izquierdo de <strong className="text-emerald-300">Audios</strong>, o{" "}
+                  <strong className="text-amber-300">Analizar con IA</strong> para cruzarlo con el expediente.
                 </p>
               </div>
 
@@ -1547,11 +1778,30 @@ export default function Home() {
                       </div>
 
                       {audio.url && (
-                        <div className="rounded-xl bg-stone-950 border border-stone-800 p-3 flex flex-col sm:flex-row sm:items-center gap-3">
-                          <audio controls src={audio.url} className="w-full h-9" />
-                          <div className="text-[11px] text-stone-400 font-mono whitespace-nowrap shrink-0">
-                            {formatearDuracion(audio.duracion)}
-                            {audio.hora ? ` · ${audio.hora}` : ""}
+                        <div className="space-y-3">
+                          <div className="rounded-xl bg-stone-950 border border-stone-800 p-3 flex flex-col sm:flex-row sm:items-center gap-3">
+                            <audio controls src={audio.url} className="w-full h-9" />
+                            <div className="text-[11px] text-stone-400 font-mono whitespace-nowrap shrink-0">
+                              {formatearDuracion(audio.duracion)}
+                              {audio.hora ? ` · ${audio.hora}` : ""}
+                            </div>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => descargarYGuardarAudio(audio)}
+                              className="px-4 py-2 rounded-lg border border-emerald-500/50 bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 text-xs font-semibold transition"
+                            >
+                              Descargar y guardar en Audios
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => analizarDesdeGrabacion(audio)}
+                              className="px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-stone-950 text-xs font-semibold transition"
+                            >
+                              Analizar con IA
+                            </button>
                           </div>
                         </div>
                       )}
@@ -1573,6 +1823,45 @@ export default function Home() {
                   <span className="text-sm font-semibold">Agregar nuevo audio</span>
                 </button>
               </div>
+            </div>
+          ) : pestana === "analisis_audio" ? (
+            <div className="max-w-4xl mx-auto space-y-5 pb-14">
+              {audioSeleccionado && (
+                <div className="rounded-2xl border border-emerald-500/30 bg-stone-900/90 p-5 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <p className="text-xs uppercase tracking-wider text-emerald-400 font-semibold">
+                        Audio analizado
+                      </p>
+                      <h3 className="text-base font-serif font-bold text-stone-100">
+                        {audioSeleccionado.nombre}
+                      </h3>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setPestana("audiencia_vivo")}
+                      className="px-3 py-1.5 rounded-lg border border-stone-700 bg-stone-950 hover:bg-stone-800 text-stone-300 text-xs transition"
+                    >
+                      Volver a Audiencia en vivo
+                    </button>
+                  </div>
+                  <audio controls src={audioSeleccionado.url} className="w-full h-9" />
+                </div>
+              )}
+
+              <VisorAnalisisEstructurado
+                texto={audioSeleccionado?.analisis || ""}
+                documentos={expedienteActivo.documentos}
+                titulo={
+                  audioSeleccionado
+                    ? `Análisis de audio: ${audioSeleccionado.nombre}`
+                    : "Análisis de audio"
+                }
+                cargando={analizandoAudio}
+                onRegenerar={() => {
+                  if (audioSeleccionado) analizarAudioConIA(audioSeleccionado);
+                }}
+              />
             </div>
           ) : (
             <VisorAnalisisEstructurado
